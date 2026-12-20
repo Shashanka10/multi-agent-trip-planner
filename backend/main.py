@@ -2,20 +2,54 @@ import traceback
 import re
 from datetime import datetime, timezone
 from threading import Lock
+from contextlib import asynccontextmanager
+
+import uvicorn
 
 from pydantic import BaseModel, Field, field_validator
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-import uvicorn
+from starlette.concurrency import run_in_threadpool
+
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 
+from backend import (
+    run_trip_agent,
+    initialize_trip_graph,
+    close_trip_graph,
+    trip_graph,
+)
 
-from backend import run_trip_agent
 
-# Rate limiting configuration
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """
+    Initialize LangGraph and PostgreSQL when FastAPI starts.
+    Close the PostgreSQL connection pool when FastAPI shuts down.
+    """
+
+    print("Starting Multi-Agent Trip Planner API...")
+
+    try:
+        initialize_trip_graph()
+        app.state.trip_graph_ready = True
+
+        print("Trip Planner API startup completed successfully.")
+
+        yield
+
+    finally:
+        print("Shutting down Trip Planner API...")
+
+        app.state.trip_graph_ready = False
+        close_trip_graph()
+
+        print("Trip Planner API shutdown completed.")
+
+
 DAILY_LIMIT = 5
 
 limiter = Limiter(
@@ -23,13 +57,14 @@ limiter = Limiter(
     headers_enabled=True,
 )
 
-# In-memory daily usage tracking (single-process demo only)
+# In-memory daily usage tracking (single-process demo only).
 daily_usage: dict[tuple[str, str], int] = {}
 daily_usage_lock = Lock()
 
 
 def reserve_daily_request(ip: str) -> bool:
     """Reserve one planning request for this IP and UTC day."""
+
     today = datetime.now(timezone.utc).date().isoformat()
     key = (ip, today)
 
@@ -48,6 +83,7 @@ def reserve_daily_request(ip: str) -> bool:
                 for entry_key, count in daily_usage.items()
                 if entry_key[1] == today
             }
+
             daily_usage.clear()
             daily_usage.update(daily_usage_copy)
 
@@ -56,11 +92,19 @@ def reserve_daily_request(ip: str) -> bool:
 
 app = FastAPI(
     title="Multi-Agent Trip Planner",
-    description="A multi-agent system for planning trips, including flight and hotel searches, itinerary generation, and final response formatting.",
+    description=(
+        "A multi-agent system for planning trips, including "
+        "flight and hotel searches, itinerary generation, "
+        "and final response formatting."
+    ),
     version="1.0.0",
+    lifespan=lifespan,
 )
 
+app.state.trip_graph_ready = False
+
 app.state.limiter = limiter
+
 app.add_exception_handler(
     RateLimitExceeded,
     _rate_limit_exceeded_handler,
@@ -76,7 +120,6 @@ app.add_middleware(
 )
 
 
-# pydantic model
 class TripRequest(BaseModel):
     message: str = Field(min_length=12, max_length=4000)
     thread_id: str | None = None
@@ -84,6 +127,7 @@ class TripRequest(BaseModel):
     @field_validator("message")
     @classmethod
     def validate_message(cls, value: str) -> str:
+
         value = value.strip()
         words = value.split()
 
@@ -107,10 +151,13 @@ class TripRequest(BaseModel):
         return value
 
 
-# API endpoint for trip planning
 @app.post("/api/plan_trip")
 @limiter.limit("1/minute")
-async def plan_trip(request: Request, request_data: TripRequest):
+async def plan_trip(
+    request: Request,
+    request_data: TripRequest,
+):
+
     client_ip = get_remote_address(request)
     user_message = request_data.message.strip()
 
@@ -119,11 +166,21 @@ async def plan_trip(request: Request, request_data: TripRequest):
             status_code=400,
             content={
                 "success": False,
-                "error": "The 'message' field is required and cannot be empty.",
+                "error": ("The 'message' field is required and cannot be empty."),
             },
         )
 
-    # Enforce the daily quota before invoking the agents.
+    # Check whether LangGraph has initialized successfully.
+    if app.state.trip_graph_ready is not True:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "success": False,
+                "error": "Trip planning service is temporarily unavailable.",
+            },
+        )
+
+    # Enforce daily quota before invoking the agents.
     if not reserve_daily_request(client_ip):
         return JSONResponse(
             status_code=429,
@@ -138,7 +195,9 @@ async def plan_trip(request: Request, request_data: TripRequest):
         )
 
     try:
-        result = run_trip_agent(
+        # Run synchronous LangGraph workflow in a worker thread.
+        result = await run_in_threadpool(
+            run_trip_agent,
             user_input=user_message,
             thread_id=request_data.thread_id,
         )
@@ -156,7 +215,7 @@ async def plan_trip(request: Request, request_data: TripRequest):
         )
 
     except Exception:
-        print("Error processing request:")
+        print("Error processing trip request:")
         traceback.print_exc()
 
         return JSONResponse(
@@ -168,13 +227,27 @@ async def plan_trip(request: Request, request_data: TripRequest):
         )
 
 
-# API endpoint for health check
 @app.get("/api/health")
 async def health_check():
+
+    graph_ready = app.state.trip_graph_ready
+
+    if not graph_ready:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "unavailable",
+                "message": (
+                    "Trip Planner API is running, "
+                    "but the database or LangGraph is not initialized."
+                ),
+            },
+        )
+
     return JSONResponse(
         content={
             "status": "healthy",
-            "message": "The Multi-Agent Trip Planner API is running smoothly.",
+            "message": ("The Multi-Agent Trip Planner API is running smoothly."),
         }
     )
 

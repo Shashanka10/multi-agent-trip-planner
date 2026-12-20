@@ -834,7 +834,7 @@ dependencies = [
     { name = "langchain-tavily" },
     { name = "langgraph" },
     { name = "langgraph-checkpoint-postgres" },
-    { name = "psycopg", extra = ["binary"] },
+    { name = "psycopg", extra = ["binary", "pool"] },
     { name = "psycopg-pool" },
     { name = "pycountry" },
     { name = "python-dotenv" },
@@ -856,7 +856,7 @@ requires-dist = [
     { name = "langchain-tavily", specifier = "==0.2.18" },
     { name = "langgraph", specifier = "==1.2.2" },
     { name = "langgraph-checkpoint-postgres", specifier = "==3.1.0" },
-    { name = "psycopg", extras = ["binary"], specifier = "==3.3.4" },
+    { name = "psycopg", extras = ["binary", "pool"], specifier = "==3.3.4" },
     { name = "psycopg-pool", specifier = "==3.3.1" },
     { name = "pycountry", specifier = "==26.2.16" },
     { name = "python-dotenv", specifier = "==1.2.2" },
@@ -1163,6 +1163,9 @@ wheels = [
 [package.optional-dependencies]
 binary = [
     { name = "psycopg-binary", marker = "implementation_name != 'pypy'" },
+]
+pool = [
+    { name = "psycopg-pool" },
 ]
 
 [[package]]

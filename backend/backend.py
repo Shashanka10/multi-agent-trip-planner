@@ -1,21 +1,25 @@
 import os
+import uuid
+import operator
+from contextlib import suppress
+from typing import TypedDict, Annotated
+
 import certifi
 from dotenv import load_dotenv
 
 load_dotenv()
 
+# SSL certificate configuration
 os.environ["SSL_CERT_FILE"] = certifi.where()
 os.environ["REQUESTS_CA_BUNDLE"] = certifi.where()
 
-from typing import TypedDict, Annotated
-import operator
-import uuid
-
 import psycopg
 from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 
 from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.postgres import PostgresSaver
+
 from langchain_core.messages import (
     AnyMessage,
     HumanMessage,
@@ -24,6 +28,7 @@ from langchain_core.messages import (
 )
 
 from langchain_groq import ChatGroq
+
 from tools.hotel_tool import tavily_search
 from tools.flight_tool import search_flights
 
@@ -33,28 +38,102 @@ def get_database_url():
 
     if not database_url:
         raise ValueError(
-            "DATABASE_URL is missing. Please add your Render Postgres database URL to the .env file."
+            "DATABASE_URL is missing. Add your Neon PostgreSQL "
+            "connection string to your environment variables."
         )
 
-    if "sslmode" not in database_url:
-        seperator = "&" if "?" in database_url else "?"
-        database_url = f"{database_url}{seperator}sslmode=require"
+    # Neon requires SSL.
+    if "sslmode=" not in database_url:
+        separator = "&" if "?" in database_url else "?"
+        database_url = f"{database_url}{separator}sslmode=require"
 
     return database_url
+
+
+# Global database pool and compiled graph.
+_conn_pool = None
+trip_graph = None
+
+
+def initialize_trip_graph():
+    """
+    Initialize the PostgreSQL connection pool and LangGraph checkpointer.
+    Call this during FastAPI startup, not during module import.
+    """
+    global _conn_pool, trip_graph
+
+    # Prevent accidental duplicate initialization.
+    if trip_graph is not None:
+        print("Trip graph is already initialized.")
+        return
+
+    database_url = get_database_url()
+
+    pool = ConnectionPool(
+        conninfo=database_url,
+        min_size=1,
+        max_size=5,
+        kwargs={
+            "autocommit": True,
+            "row_factory": dict_row,
+            # Useful with pooled PostgreSQL connections.
+            "prepare_threshold": 0,
+        },
+        open=False,
+    )
+
+    try:
+        print("Connecting to PostgreSQL...")
+
+        pool.open(wait=True)
+
+        checkpointer = PostgresSaver(pool)
+        checkpointer.setup()
+
+        compiled_graph = graph.compile(checkpointer=checkpointer)
+
+        _conn_pool = pool
+        trip_graph = compiled_graph
+
+        print("Neon PostgreSQL connected successfully!")
+        print("LangGraph initialized successfully!")
+
+    except Exception:
+        # Avoid leaving an unusable pool open if initialization fails.
+        with suppress(Exception):
+            pool.close()
+
+        raise
+
+
+def close_trip_graph():
+    """
+    Close the PostgreSQL connection pool during FastAPI shutdown.
+    """
+    global _conn_pool, trip_graph
+
+    if _conn_pool is not None:
+        _conn_pool.close()
+        _conn_pool = None
+
+    trip_graph = None
+
+    print("PostgreSQL connection pool closed.")
 
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 
 if not GROQ_API_KEY:
     raise ValueError(
-        "GROQ_API_KEY is missing. Please add your GROQ API key to the .env file."
+        "GROQ_API_KEY is missing. Add your Groq API key to your environment variables."
     )
 
-# LLM
-llm = ChatGroq(model="openai/gpt-oss-20b", api_key=GROQ_API_KEY)
+llm = ChatGroq(
+    model="openai/gpt-oss-20b",
+    api_key=GROQ_API_KEY,
+)
 
 
-# state
 class TripState(TypedDict):
     messages: Annotated[list[AnyMessage], operator.add]
     user_query: str
@@ -64,9 +143,9 @@ class TripState(TypedDict):
     llm_calls: int
 
 
-# Flight Agent
 def flight_agent(state: TripState):
     query = state["user_query"]
+
     flight_data = search_flights(query)
 
     return {
@@ -76,9 +155,9 @@ def flight_agent(state: TripState):
     }
 
 
-# Hotel Agent
 def hotel_agent(state: TripState):
     query = f"Best hotels for {state['user_query']}"
+
     hotel_results = tavily_search(query)
 
     return {
@@ -88,7 +167,6 @@ def hotel_agent(state: TripState):
     }
 
 
-# Itinerary Agent
 def itinerary_agent(state: TripState):
     prompt = f"""
 Create a complete trip itinerary.
@@ -119,7 +197,6 @@ Make the itinerary practical, budget-aware, and easy to follow.
     }
 
 
-# Final Response Agent
 def final_agent(state: TripState):
     final_prompt = f"""
 Generate the final trip response for the user.
@@ -158,10 +235,12 @@ Important:
         ]
     )
 
-    return {"messages": [response], "llm_calls": state.get("llm_calls", 0) + 1}
+    return {
+        "messages": [response],
+        "llm_calls": state.get("llm_calls", 0) + 1,
+    }
 
 
-# Build Graph
 graph = StateGraph(TripState)
 
 graph.add_node("flight_agent", flight_agent)
@@ -176,25 +255,23 @@ graph.add_edge("itinerary_agent", "final_agent")
 graph.add_edge("final_agent", END)
 
 
-# PostgreSQL Checkpointer
-DATABASE_URL = get_database_url()
+def run_trip_agent(
+    user_input: str,
+    thread_id: str | None = None,
+):
+    if trip_graph is None:
+        raise RuntimeError(
+            "Trip graph has not been initialized. Check the FastAPI startup logs."
+        )
 
-_conn = psycopg.connect(DATABASE_URL, autocommit=True, row_factory=dict_row)
-
-checkpointer = PostgresSaver(_conn)
-checkpointer.setup()
-
-trip_graph = graph.compile(checkpointer=checkpointer)
-
-
-# Function for FastAPI
-
-
-def run_trip_agent(user_input: str, thread_id: str | None = None):
     if not thread_id:
         thread_id = f"user_{uuid.uuid4().hex}"
 
-    config = {"configurable": {"thread_id": thread_id}}
+    config = {
+        "configurable": {
+            "thread_id": thread_id,
+        }
+    }
 
     result = trip_graph.invoke(
         {
